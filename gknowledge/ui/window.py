@@ -347,7 +347,6 @@ class MainWindow(Adw.ApplicationWindow):
         self.sources_list = self._sidebar_list(self._on_source_selected)
 
         self.ingest_btn = Gtk.Button(label="Ingest Queued")
-        self.ingest_btn.add_css_class("suggested-action")
         self.ingest_btn.set_action_name("win.ingest")
         self.reingest_btn = Gtk.Button(label="Re-ingest")
         self.reingest_btn.set_sensitive(False)
@@ -450,6 +449,10 @@ class MainWindow(Adw.ApplicationWindow):
         n = len(pending)
         self.ingest_btn.set_label(f"Ingest Queued ({n})" if n else "Ingest Queued")
         self.ingest_btn.set_sensitive(n > 0 and not self.ingestion.is_running())
+        if n > 0:
+            self.ingest_btn.add_css_class("suggested-action")
+        else:
+            self.ingest_btn.remove_css_class("suggested-action")
         self._update_source_action_buttons()
 
     # -- knowledge pane ------------------------------------------------------

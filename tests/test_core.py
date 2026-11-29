@@ -8,6 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from gknowledge.core import parsers
 from gknowledge.core.ingestion import IngestionManager
 from gknowledge.core.knowledge import KnowledgeWriter
 from gknowledge.core.lint import ChangeDetector, stale_sources
@@ -73,6 +74,39 @@ def _write_minimal_epub(path: Path, chapter: str) -> None:
         zf.writestr("META-INF/container.xml", container)
         zf.writestr("OEBPS/content.opf", opf)
         zf.writestr("OEBPS/chapter1.xhtml", chapter)
+
+
+def _write_minimal_docx(path: Path, body: str) -> None:
+    """Build the smallest docx Word would open: no binary fixture."""
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" '
+        'ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/word/document.xml" ContentType="application/'
+        'vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        '</Types>'
+    )
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships '
+        'xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+        'relationships/officeDocument" Target="word/document.xml"/>'
+        '</Relationships>'
+    )
+    document = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document '
+        'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f'<w:body>{body}</w:body></w:document>'
+    )
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", rels)
+        zf.writestr("word/document.xml", document)
 
 
 def test_project_layout(tmp_path):
@@ -280,6 +314,68 @@ extractor only needs a sentence or two of real text to summarize.</p>
     proj.close()
 
 
+def test_import_and_ingest_docx(tmp_path):
+    proj = make_project(tmp_path)
+    docx = tmp_path / "smoke.docx"
+    _write_minimal_docx(
+        docx,
+        '<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr>'
+        "<w:r><w:t>DOCX Smoke Test</w:t></w:r></w:p>"
+        "<w:p><w:r><w:t>DOCX smoke test content for the gknowledge test suite. "
+        "The offline extractor only needs a sentence or two of real text to "
+        "summarize.</w:t></w:r></w:p>"
+        "<w:tbl><w:tr>"
+        "<w:tc><w:p><w:r><w:t>Cell A</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>Cell B</w:t></w:r></w:p></w:tc>"
+        "</w:tr></w:tbl>",
+    )
+
+    parsed = parsers.parse(docx)
+    # Word heading styles become Markdown headings, table cells join on a row.
+    assert parsed.startswith("# DOCX Smoke Test")
+    assert "DOCX smoke test content" in parsed
+    assert "Cell A | Cell B" in parsed
+
+    mgr = IngestionManager(proj, build_provider(proj.settings.as_dict()))
+    source = mgr.import_file(docx)
+    assert source is not None
+    # The title came out of the document, not the file stem.
+    assert source.title == "DOCX Smoke Test"
+
+    done = mgr.process_pending()
+    assert done == 1
+
+    source = proj.store.get_source(source.id)
+    assert source.status == SourceStatus.INGESTED
+
+    pages = proj.store.list_pages()
+    source_page = next(p for p in pages if p.kind == PageKind.SOURCE)
+    md = (proj.knowledge_dir / source_page.rel_path).read_text("utf-8")
+    assert "DOCX smoke test content" in md
+    proj.close()
+
+
+def test_parse_docx_returns_empty_on_corrupt_file(tmp_path):
+    """A broken or non-zip file yields "" instead of raising, like the PDF path."""
+    bad = tmp_path / "broken.docx"
+    bad.write_bytes(b"this is not a zip archive")
+    assert parsers.parse(bad) == ""
+
+
+def test_import_folder_accepts_docx(tmp_path):
+    proj = make_project(tmp_path)
+    folder = tmp_path / "drop"
+    folder.mkdir()
+    _write_minimal_docx(
+        folder / "note.docx",
+        "<w:p><w:r><w:t>Folder import content.</w:t></w:r></w:p>",
+    )
+    mgr = IngestionManager(proj, build_provider(proj.settings.as_dict()))
+    outcome = mgr.import_folder(folder)
+    assert [s.title for s in outcome.imported] == ["Folder import content."]
+    proj.close()
+
+
 def test_lint_flags_and_refreshes_sources_whose_original_changed(tmp_path):
     proj = make_project(tmp_path)
     src_file = tmp_path / "solar.md"
@@ -344,7 +440,10 @@ if __name__ == "__main__":  # allow running without pytest
                      ("e", test_reingest_clears_stale_pages_and_rebuilds_source),
                      ("f", test_remove_source_detaches_shared_pages_and_deletes_orphans),
                      ("g", test_lint_flags_and_refreshes_sources_whose_original_changed),
-                     ("h", test_store_converts_a_wal_database)):
+                     ("h", test_store_converts_a_wal_database),
+                     ("i", test_import_and_ingest_docx),
+                     ("j", test_parse_docx_returns_empty_on_corrupt_file),
+                     ("k", test_import_folder_accepts_docx)):
         d = tmp / name
         d.mkdir(parents=True, exist_ok=True)
         fn(d)

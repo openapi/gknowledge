@@ -32,7 +32,7 @@ Progress = Callable[[str, Job, str], None]
 
 IMPORTABLE_SUFFIXES = (
     parsers.TEXT_EXTS | parsers.HTML_EXTS | parsers.CODE_EXTS
-    | parsers.EPUB_EXTS | {".pdf"}
+    | parsers.EPUB_EXTS | parsers.DOCX_EXTS | {".pdf"}
 )
 
 

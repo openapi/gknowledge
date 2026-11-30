@@ -23,6 +23,7 @@ SQLite index under ``index/``.
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -31,6 +32,7 @@ from .store import Store
 
 MANIFEST = "gknowledge.json"
 FORMAT_VERSION = 1
+DEFAULT_INGESTION_WORKERS = 2
 
 KNOWLEDGE_SUBDIRS = {
     PageKind.SOURCE: "sources",
@@ -50,6 +52,7 @@ class Settings:
     model: str = "gpt-4o-mini"
     embed_model: str = ""
     language: str = "English"
+    ingestion_workers: int = DEFAULT_INGESTION_WORKERS
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -64,6 +67,7 @@ class Project:
     def __init__(self, root: str | Path):
         self.root = Path(root)
         self.store = Store(self.index_dir / "knowledge.db")
+        self._ingestion_lock = threading.Lock()
         self._settings = self._load_settings()
 
     # -- lifecycle -----------------------------------------------------------

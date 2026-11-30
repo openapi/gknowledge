@@ -172,6 +172,10 @@ make start      # opens a demo project with six AI papers already ingested
 
 Nothing is sent anywhere unless you pick a provider that is not offline.
 
+Ingestion analyzes up to two sources at a time by default. Set `ingestion_workers`
+in your project's `settings/settings.json` to `1` for serial ingestion or `3`
+to allow three sources at a time. Wiki updates are applied in queue order.
+
 ## How it compares
 
 | | gknowledge | LLM Wiki | Tolaria | OpenKnowledge | Reor (archived) | Khoj |

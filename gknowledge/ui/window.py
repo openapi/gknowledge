@@ -447,9 +447,13 @@ class MainWindow(Adw.ApplicationWindow):
         pending = [j for j in self.project.store.pending_jobs()
                    if j.state != JobState.FAILED]
         n = len(pending)
-        self.ingest_btn.set_label(f"Ingest Queued ({n})" if n else "Ingest Queued")
-        self.ingest_btn.set_sensitive(n > 0 and not self.ingestion.is_running())
-        if n > 0:
+        catalog_pending = self.ingestion.needs_catalog_refresh()
+        label = f"Ingest Queued ({n})" if n else "Ingest Queued"
+        if not n and catalog_pending:
+            label = "Refresh Knowledge Index"
+        self.ingest_btn.set_label(label)
+        self.ingest_btn.set_sensitive(bool(n or catalog_pending) and not self.ingestion.is_running())
+        if n or catalog_pending:
             self.ingest_btn.add_css_class("suggested-action")
         else:
             self.ingest_btn.remove_css_class("suggested-action")
@@ -824,6 +828,7 @@ class MainWindow(Adw.ApplicationWindow):
     def _on_ingest(self, *_a):
         if not self.ingestion or self.ingestion.is_running():
             return
+        catalog_pending = self.ingestion.needs_catalog_refresh()
         self.progress.set_visible(True)
         self.progress.set_fraction(0.0)
         self.ingest_btn.set_sensitive(False)
@@ -846,12 +851,19 @@ class MainWindow(Adw.ApplicationWindow):
             def done():
                 self.progress.set_visible(False)
                 self.refresh_all()
-                self.toast(f"Ingested {count} source(s)")
+                if count or not catalog_pending:
+                    self.toast(f"Ingested {count} source(s)")
+                elif not self.ingestion.needs_catalog_refresh():
+                    self.toast("Knowledge index refreshed")
                 self._update_ingest_button()
                 return False
             GLib.idle_add(done)
 
-        self.ingestion.start(progress=progress, on_finish=finished)
+        self.ingestion.start(
+            progress=progress,
+            on_finish=finished,
+            on_error=lambda message: GLib.idle_add(self.toast, GLib.markup_escape_text(message)),
+        )
         self._update_source_action_buttons()
 
     # -- drift ---------------------------------------------------------------

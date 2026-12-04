@@ -10,15 +10,17 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pytest
 
-from gknowledge.providers.base import LLMMessage, ProviderError
+from gknowledge.providers import chatgpt
+from gknowledge.providers.base import LLMMessage, LLMResponse, ProviderError
 from gknowledge.providers.chatgpt import (
-    AccountStore, ChatGPTAuth, ChatGPTPlanProvider, SignInError)
+    AccountStore, ChatGPTAccount, ChatGPTAuth, ChatGPTPlanProvider, SignInError)
 
 
 def _jwt(claims: dict) -> str:
@@ -183,6 +185,47 @@ def test_provider_streams_with_plan_rules(tmp_path):
         assert "Be brief." in p["instructions"] and "JSON" in p["instructions"]
     finally:
         fake.close()
+
+
+def test_overlapping_completions_reuse_refreshed_access_token(tmp_path, monkeypatch):
+    store = AccountStore(tmp_path / "chatgpt.json")
+    store.save(ChatGPTAccount(
+        host_id="test-host", client_id="test-client", access_token="rejected",
+        refresh_token="test-refresh", scope=chatgpt.SPEND_SCOPE,
+        expires_at=time.time() + 3600,
+    ))
+    auth = ChatGPTAuth(store)
+    provider = ChatGPTPlanProvider("gpt-test", auth=auth)
+    monkeypatch.setattr(chatgpt, "_http_json", lambda *_a, **_kw: {"models": [{"slug": "gpt-test"}]})
+
+    refreshes = []
+    refresh_lock = threading.Lock()
+
+    def refresh():
+        with refresh_lock:
+            account = store.load()
+            refreshes.append(account.access_token)
+            account.access_token = "refreshed"
+            store.save(account)
+            return account
+
+    both_streaming = threading.Barrier(2)
+
+    def stream(payload, token):
+        assert payload["model"] == "gpt-test"
+        if token == "rejected":
+            both_streaming.wait(timeout=5)
+            raise chatgpt._Unauthorized()
+        return LLMResponse(content=token)
+
+    monkeypatch.setattr(auth, "refresh", refresh)
+    monkeypatch.setattr(provider, "_stream", stream)
+    messages = [LLMMessage("user", "hello")]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(provider.complete, [messages, messages]))
+
+    assert [response.content for response in responses] == ["refreshed", "refreshed"]
+    assert refreshes == ["rejected"]
 
 
 def test_usage_limit_is_reported(tmp_path):

@@ -360,11 +360,13 @@ class ChatGPTPlanProvider(LLMProvider):
         self.api_base = api_base.rstrip("/")
         self.configured_model = model
         self._model: str | None = None
+        self._session_lock = threading.Lock()
         self.name = (f"ChatGPT plan · {model}" if model
                      else "ChatGPT plan · automatic model")
 
     def available(self) -> bool:
-        return self.auth.store.load().sharing
+        with self._session_lock:
+            return self.auth.store.load().sharing
 
     # -- model resolution --------------------------------------------------------------
     def list_models(self) -> list[dict]:
@@ -373,9 +375,13 @@ class ChatGPTPlanProvider(LLMProvider):
         The endpoint returns ``{"models": [{slug, display_name, visibility,
         priority, ...}]}``; only ``visibility == "list"`` entries are shown.
         """
-        acct = self.auth.valid_account()
+        with self._session_lock:
+            acct = self.auth.valid_account()
+        return self._list_models(acct.access_token)
+
+    def _list_models(self, token: str) -> list[dict]:
         data = _http_json(f"{self.api_base}/models",
-                          headers={"Authorization": f"Bearer {acct.access_token}"},
+                          headers={"Authorization": f"Bearer {token}"},
                           timeout=20)
         models = [m for m in data.get("models", [])
                   if m.get("visibility", "list") == "list" and m.get("slug")]
@@ -388,7 +394,7 @@ class ChatGPTPlanProvider(LLMProvider):
         if self._model:
             return self._model
         try:
-            slugs = [m["slug"] for m in self.list_models()]
+            slugs = [m["slug"] for m in self._list_models(token)]
         except (ProviderError, KeyError):
             slugs = []
         if self.configured_model and (not slugs or self.configured_model in slugs):
@@ -405,7 +411,11 @@ class ChatGPTPlanProvider(LLMProvider):
                  temperature: float = 0.2, max_tokens: int | None = None) -> LLMResponse:
         # Plan usage rejects explicit system items, temperature and
         # max_output_tokens: system text goes in `instructions`.
-        acct = self.auth.valid_account()
+        # Account refresh and model selection share state across requests.
+        # Streaming can proceed independently with the chosen token and model.
+        with self._session_lock:
+            acct = self.auth.valid_account()
+            model = self._resolve_model(acct.access_token)
         instructions = "\n\n".join(m.content for m in messages if m.role == "system")
         if json_object:
             instructions += "\n\nRespond with a single valid JSON object and nothing else."
@@ -416,7 +426,7 @@ class ChatGPTPlanProvider(LLMProvider):
             ctype = "output_text" if m.role == "assistant" else "input_text"
             items.append({"role": m.role,
                           "content": [{"type": ctype, "text": m.content}]})
-        payload = {"model": self._resolve_model(acct.access_token),
+        payload = {"model": model,
                    "instructions": instructions.strip() or "You are a helpful assistant.",
                    "input": items, "store": False, "stream": True}
 
@@ -426,7 +436,11 @@ class ChatGPTPlanProvider(LLMProvider):
             except _Unauthorized:
                 if attempt:
                     raise ProviderError("ChatGPT rejected the access token.")
-                acct = self.auth.refresh()
+                with self._session_lock:
+                    current = self.auth.valid_account()
+                    if current.access_token == acct.access_token:
+                        current = self.auth.refresh()
+                    acct = current
         raise ProviderError("Unreachable")  # pragma: no cover
 
     def _stream(self, payload: dict, token: str) -> LLMResponse:

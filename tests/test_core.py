@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import zipfile
 from pathlib import Path
+from threading import Barrier, Event, Lock
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -13,11 +16,12 @@ from gknowledge.core.ingestion import IngestionManager
 from gknowledge.core.knowledge import KnowledgeWriter
 from gknowledge.core.lint import ChangeDetector, stale_sources
 from gknowledge.core.models import (
-    Page, PageKind, ReviewAction, ReviewItem, Source, SourceStatus,
+    JobState, Page, PageKind, ReviewAction, ReviewItem, Source, SourceStatus,
 )
 from gknowledge.core.project import Project, Settings
 from gknowledge.core.query import QueryEngine
 from gknowledge.providers import build_provider
+from gknowledge.providers.base import LLMProvider, LLMResponse
 
 SAMPLE = """# Solar Energy Basics
 
@@ -152,6 +156,282 @@ def test_import_ingest_and_dedup(tmp_path):
     assert md.startswith("---")
     assert "generated: true" in md
     proj.close()
+
+
+class _SharedEntityProvider(LLMProvider):
+    def __init__(self, overlapping_title_markers):
+        self.markers = overlapping_title_markers
+        self.barrier = Barrier(len(self.markers))
+        self.second_finished = Event()
+        self.completed = []
+        self.lock = Lock()
+        self.active = 0
+        self.peak = 0
+
+    def available(self):
+        return True
+
+    def complete(self, messages, **kwargs):
+        text = messages[-1].content
+        marker = next((marker for marker in self.markers if marker in text), None)
+        with self.lock:
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+        try:
+            if marker is not None:
+                self.barrier.wait(timeout=5)
+                if marker == self.markers[0] and not self.second_finished.wait(timeout=5):
+                    raise TimeoutError("The second provider call did not finish.")
+            return LLMResponse(json.dumps({
+                "summary": "A source about the local observatory.",
+                "entities": [{"name": "Lunar Observatory",
+                              "description": "The observatory studies the Moon."}],
+            }))
+        finally:
+            with self.lock:
+                self.active -= 1
+                self.completed.append(marker)
+            if marker is not None and marker == self.markers[1]:
+                self.second_finished.set()
+
+
+def _import_numbered_sources(mgr, tmp_path, count):
+    sources = []
+    for number in range(1, count + 1):
+        src_file = tmp_path / f"night-{number}.md"
+        src_file.write_text(
+            f"# Research Night {number}\n\nA unique observing report for night {number}.\n",
+            "utf-8",
+        )
+        source = mgr.import_file(src_file)
+        assert source is not None
+        sources.append(source)
+    return sources
+
+
+def test_ingestion_overlaps_analysis_and_rebuilds_once_in_queue_order(tmp_path):
+    proj = make_project(tmp_path)
+    try:
+        provider = _SharedEntityProvider(("Research Night 1", "Research Night 2"))
+        mgr = IngestionManager(proj, provider)
+        sources = _import_numbered_sources(mgr, tmp_path, 3)
+        completed = []
+
+        def progress(event, job, _message):
+            if event == "done":
+                completed.append(job.source_id)
+
+        with (
+            patch.object(KnowledgeWriter, "rebuild_index", autospec=True,
+                         side_effect=KnowledgeWriter.rebuild_index) as rebuild_index,
+            patch.object(KnowledgeWriter, "rebuild_overview", autospec=True,
+                         side_effect=KnowledgeWriter.rebuild_overview) as rebuild_overview,
+        ):
+            done = mgr.process_pending(progress)
+
+        assert provider.peak == 2
+        assert provider.completed.index("Research Night 2") < provider.completed.index("Research Night 1")
+        assert done == 3
+        assert completed == [source.id for source in sources]
+        assert rebuild_index.call_count == rebuild_overview.call_count == 1
+        entities = proj.store.list_pages(PageKind.ENTITY)
+        assert [page.slug for page in entities] == ["lunar-observatory"]
+        assert entities[0].sources == completed
+        assert {link.from_slug for link in proj.store.all_links()
+                if link.to_slug == entities[0].slug} == {
+                    "research-night-1", "research-night-2", "research-night-3",
+                }
+        index = (proj.knowledge_dir / "index.md").read_text("utf-8")
+        assert all(f"[[research-night-{number}]]" in index for number in range(1, 4))
+    finally:
+        proj.close()
+
+
+def test_ingestion_uses_configured_worker_count(tmp_path):
+    proj = make_project(tmp_path)
+    try:
+        proj.save_settings(Settings(provider="offline", ingestion_workers=3))
+        proj.close()
+        proj = Project.open(proj.root)
+        provider = _SharedEntityProvider(tuple(f"Research Night {n}" for n in range(1, 4)))
+        mgr = IngestionManager(proj, provider)
+        _import_numbered_sources(mgr, tmp_path, 4)
+        assert mgr.process_pending() == 4
+        assert provider.peak == 3
+    finally:
+        proj.close()
+
+
+def test_ingestion_max_jobs_counts_successes_through_failed_source(tmp_path):
+    proj = make_project(tmp_path)
+    try:
+        mgr = IngestionManager(proj)
+        missing, good, later = _import_numbered_sources(mgr, tmp_path, 3)
+        (proj.sources_dir / missing.rel_path).unlink()
+
+        assert mgr.process_pending(max_jobs=1) == 1
+        jobs = {job.source_id: job for job in proj.store.list_jobs()}
+        assert jobs[missing.id].state == JobState.FAILED
+        assert jobs[missing.id].attempts == 3
+        assert jobs[missing.id].error
+        assert jobs[good.id].state == JobState.DONE
+        assert jobs[good.id].attempts == 1
+        assert jobs[later.id].state == JobState.QUEUED
+        assert jobs[later.id].attempts == 0
+        # A persisted job from an interrupted run is eligible again on reopen.
+        jobs[later.id].state = JobState.RUNNING
+        jobs[later.id].attempts = 1
+        proj.store.upsert_job(jobs[later.id])
+        proj.close()
+        proj = Project.open(proj.root)
+        assert IngestionManager(proj).process_pending() == 1
+        recovered = {job.source_id: job for job in proj.store.list_jobs()}
+        assert recovered[later.id].state == JobState.DONE
+        assert recovered[later.id].attempts == 2
+        assert recovered[good.id].attempts == 1
+    finally:
+        proj.close()
+
+
+def test_ingestion_cancellation_finishes_started_jobs_without_starting_more(tmp_path):
+    class CancellingProvider(_SharedEntityProvider):
+        def complete(self, messages, **kwargs):
+            if "Research Night 2" in messages[-1].content:
+                mgr.cancel()
+            return super().complete(messages, **kwargs)
+
+    proj = make_project(tmp_path)
+    try:
+        provider = CancellingProvider(("Research Night 1", "Research Night 2"))
+        mgr = IngestionManager(proj, provider)
+        first, second, later = _import_numbered_sources(mgr, tmp_path, 3)
+
+        assert mgr.process_pending() == 2
+        jobs = {job.source_id: job for job in proj.store.list_jobs()}
+        assert jobs[first.id].state == jobs[second.id].state == JobState.DONE
+        assert jobs[later.id].state == JobState.QUEUED
+        assert jobs[later.id].attempts == 0
+        assert IngestionManager(proj, provider).process_pending() == 1
+    finally:
+        proj.close()
+
+
+def test_ingestion_retries_catalog_after_reopen_without_replaying_jobs(tmp_path):
+    proj = make_project(tmp_path)
+    try:
+        mgr = IngestionManager(proj)
+        source, = _import_numbered_sources(mgr, tmp_path, 1)
+        with patch.object(KnowledgeWriter, "rebuild_overview",
+                          side_effect=OSError("catalog unavailable")):
+            try:
+                mgr.process_pending()
+            except OSError:
+                pass
+            else:
+                raise AssertionError("The catalog write failed without reporting an error.")
+        job, = proj.store.list_jobs()
+        assert job.state == JobState.DONE
+
+        proj.close()
+        proj = Project.open(proj.root)
+        provider = _SharedEntityProvider(("Uncalled first", "Uncalled second"))
+        mgr = IngestionManager(proj, provider)
+        with (
+            patch.object(KnowledgeWriter, "rebuild_index", autospec=True,
+                         side_effect=KnowledgeWriter.rebuild_index) as rebuild_index,
+            patch.object(KnowledgeWriter, "rebuild_overview", autospec=True,
+                         side_effect=KnowledgeWriter.rebuild_overview) as rebuild_overview,
+        ):
+            assert mgr.process_pending() == 0
+            assert mgr.process_pending() == 0
+            assert not provider.completed
+            assert rebuild_index.call_count == rebuild_overview.call_count == 1
+        assert proj.store.get_source(source.id).status == SourceStatus.INGESTED
+        assert proj.store.list_jobs()[0].attempts == 1
+        assert "[[research-night-1]]" in (proj.knowledge_dir / "index.md").read_text("utf-8")
+        assert "**1 sources**" in (proj.knowledge_dir / "overview.md").read_text("utf-8")
+    finally:
+        proj.close()
+
+
+def test_ingestion_retries_early_source_before_publishing_later_source(tmp_path):
+    class TransientFailureProvider(LLMProvider):
+        def __init__(self):
+            self.alpha_attempts = 0
+
+        def available(self):
+            return True
+
+        def complete(self, messages, **kwargs):
+            title = "Alpha" if "Alpha Report" in messages[-1].content else "Beta"
+            if title == "Alpha":
+                self.alpha_attempts += 1
+                if self.alpha_attempts == 1:
+                    raise RuntimeError("transient analysis failure")
+            return LLMResponse(json.dumps({
+                "entities": [{"name": "Lunar Observatory",
+                              "description": f"{title} documented the Lunar Observatory."}],
+            }))
+
+    proj = make_project(tmp_path)
+    try:
+        provider = TransientFailureProvider()
+        mgr = IngestionManager(proj, provider)
+        sources = []
+        for title in ("Alpha Report", "Beta Report"):
+            path = tmp_path / f"{title}.md"
+            path.write_text(f"# {title}\n\nObservations from the local site.\n", "utf-8")
+            source = mgr.import_file(path)
+            assert source is not None
+            sources.append(source)
+
+        assert mgr.process_pending() == 2
+        assert provider.alpha_attempts == 2
+        shared = proj.store.get_page("lunar-observatory")
+        assert shared is not None
+        assert shared.sources == [source.id for source in sources]
+        assert shared.summary == "Alpha documented the Lunar Observatory."
+    finally:
+        proj.close()
+
+
+def test_parallel_offline_ingestion_matches_serial_knowledge(tmp_path):
+    documents = (
+        "# Dawn Report\n\nThe team at Lunar Observatory recorded the sunrise.\n",
+        "# Dusk Report\n\nThe staff at Lunar Observatory observed the falling light.\n",
+    )
+    snapshots = []
+    for workers in (1, 2):
+        proj = Project.create(tmp_path / f"workers-{workers}", name="Test KB")
+        try:
+            proj.save_settings(Settings(ingestion_workers=workers))
+            note = proj.root / "notes" / "observations.md"
+            note.write_text("---\nsource: human\n---\n\nMy observations.\n", "utf-8")
+            original_note = note.read_bytes()
+            mgr = IngestionManager(proj)
+            titles = {}
+            for number, text in enumerate(documents):
+                path = tmp_path / f"report-{number}.md"
+                path.write_text(text, "utf-8")
+                source = mgr.import_file(path)
+                assert source is not None
+                titles[source.id] = source.title
+            assert mgr.process_pending() == len(documents)
+            assert note.read_bytes() == original_note
+
+            writer = KnowledgeWriter(proj)
+            entity = proj.store.get_page("lunar-observatory")
+            assert entity is not None
+            assert [titles[source_id] for source_id in entity.sources] == [
+                "Dawn Report", "Dusk Report",
+            ]
+            snapshots.append({
+                page.slug: (writer.read_body(page), [titles[sid] for sid in page.sources])
+                for page in proj.store.list_pages()
+            })
+        finally:
+            proj.close()
+    assert snapshots[0] == snapshots[1]
 
 
 def test_reingest_clears_stale_pages_and_rebuilds_source(tmp_path):
@@ -443,7 +723,14 @@ if __name__ == "__main__":  # allow running without pytest
                      ("h", test_store_converts_a_wal_database),
                      ("i", test_import_and_ingest_docx),
                      ("j", test_parse_docx_returns_empty_on_corrupt_file),
-                     ("k", test_import_folder_accepts_docx)):
+                     ("k", test_import_folder_accepts_docx),
+                     ("l", test_ingestion_overlaps_analysis_and_rebuilds_once_in_queue_order),
+                     ("m", test_ingestion_uses_configured_worker_count),
+                     ("n", test_ingestion_max_jobs_counts_successes_through_failed_source),
+                     ("o", test_parallel_offline_ingestion_matches_serial_knowledge),
+                     ("p", test_ingestion_cancellation_finishes_started_jobs_without_starting_more),
+                     ("q", test_ingestion_retries_catalog_after_reopen_without_replaying_jobs),
+                     ("r", test_ingestion_retries_early_source_before_publishing_later_source)):
         d = tmp / name
         d.mkdir(parents=True, exist_ok=True)
         fn(d)

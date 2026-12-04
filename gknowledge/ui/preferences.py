@@ -433,6 +433,7 @@ class PreferencesDialog(Adw.PreferencesWindow):
             api_key=self._api_key.get_text().strip(),
             model=model,
             language=_LANGS[self._lang.get_selected()],
+            ingestion_workers=self._project.settings.ingestion_workers,
         )
         self._cancel.set()
         self._project.save_settings(settings)

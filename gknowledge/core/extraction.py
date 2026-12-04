@@ -283,9 +283,16 @@ class ExtractionPipeline:
     # -- orchestration -------------------------------------------------------
     def ingest_source(self, source: Source, text: str) -> ExtractionResult:
         analysis = self.analyze(text)
+        result = self.persist_analysis(source, text, analysis, fallback=self.last_fallback)
+        self.rebuild_catalog()
+        return result
+
+    def persist_analysis(self, source: Source, text: str, analysis: dict, *,
+                         fallback: str = "") -> ExtractionResult:
+        """Generate and write one source's pages against the current wiki."""
         existing = {p.slug for p in self.project.store.list_pages()}
         result = self.generate(source, analysis, existing, text)
-        result.fallback = self.last_fallback
+        result.fallback = fallback
 
         source_slug = None
         for page in result.pages:
@@ -303,8 +310,6 @@ class ExtractionPipeline:
         for item in result.reviews:
             self.project.store.upsert_review(item)
 
-        self.writer.rebuild_index()
-        self.writer.rebuild_overview()
         self.writer.append_log(
             "ingest",
             f"{source.title}: {len(result.pages)} pages, {len(result.reviews)} reviews"
@@ -312,6 +317,10 @@ class ExtractionPipeline:
                if result.fallback else ""),
         )
         return result
+
+    def rebuild_catalog(self) -> None:
+        self.writer.rebuild_index()
+        self.writer.rebuild_overview()
 
 
 # -- helpers -----------------------------------------------------------------

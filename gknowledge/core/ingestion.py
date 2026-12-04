@@ -1,10 +1,9 @@
 """Ingestion queue: import → parse → extract, with persistence and recovery.
 
 Jobs live in the store, so a queue survives restarts and can be resumed. Import
-is cache-aware: a file whose SHA-256 already exists is skipped (its job is
-marked ``SKIPPED``) instead of re-spending an LLM call. Processing is serial to
-avoid concurrent provider calls, and can run synchronously (tests, CLI) or on a
-background thread (UI) via :meth:`process_pending`.
+is cache-aware: a file whose SHA-256 already exists is skipped instead of
+re-spending an LLM call. Sources are analyzed concurrently and applied to the
+wiki in queue order. Processing can run synchronously or on a background thread.
 """
 
 from __future__ import annotations
@@ -13,6 +12,7 @@ import json
 import re
 import shutil
 import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -25,7 +25,7 @@ from .hashing import hash_file
 from .knowledge import KnowledgeWriter
 from .lint import origin_of
 from .models import Job, JobState, PageKind, Source, SourceStatus, new_id, now
-from .project import Project
+from .project import DEFAULT_INGESTION_WORKERS, Project
 
 # progress(event: str, job: Job, message: str) -> None
 Progress = Callable[[str, Job, str], None]
@@ -42,13 +42,20 @@ class ImportOutcome:
     skipped: list[Source]  # duplicate content (same hash)
 
 
+class CatalogRefreshError(OSError):
+    def __init__(self, completed: int, cause: OSError):
+        super().__init__(f"Could not refresh the knowledge index and overview: {cause}")
+        self.completed = completed
+
+
 class IngestionManager:
     def __init__(self, project: Project, provider: LLMProvider | None = None):
         self.project = project
         self.store = project.store
         self.provider = provider or build_provider(project.settings.as_dict())
         self._cancel = threading.Event()
-        self._thread: threading.Thread | None = None
+        self._run_lock = project._ingestion_lock
+        self._catalog_dirty = project.cache_dir / "ingestion-catalog-dirty"
 
     def set_provider(self, provider: LLMProvider) -> None:
         self.provider = provider
@@ -261,30 +268,41 @@ class IngestionManager:
         return count
 
     # -- processing ----------------------------------------------------------
-    def _process_job(self, job: Job, pipeline: ExtractionPipeline, progress: Progress | None):
+    def _start_job(self, job: Job, progress: Progress | None) -> Source | None:
         source = self.store.get_source(job.source_id)
         if source is None:
             job.state = JobState.FAILED
             job.error = "source missing"
             job.updated_at = now()
             self.store.upsert_job(job)
-            return
+            return None
 
         job.state = JobState.RUNNING
         job.attempts += 1
         job.updated_at = now()
         self.store.upsert_job(job)
         _emit(progress, "start", job, source.title)
+        return source
 
+    def _analyze_source(self, source: Source, provider: LLMProvider) -> tuple[str, dict, str]:
+        text = parsers.parse(self.project.sources_dir / source.rel_path)
+        if not text.strip():
+            raise ValueError("no extractable text")
+        pipeline = ExtractionPipeline(self.project, provider)
+        return text, pipeline.analyze(text), pipeline.last_fallback
+
+    def _finish_job(self, job: Job, source: Source, analysis: Future[tuple[str, dict, str]],
+                    pipeline: ExtractionPipeline, progress: Progress | None) -> bool:
         try:
-            fp = self.project.sources_dir / source.rel_path
-            text = parsers.parse(fp)
-            if not text.strip():
-                raise ValueError("no extractable text")
+            text, data, fallback = analysis.result()
             source.status = SourceStatus.PARSED
             self.store.upsert_source(source)
 
-            result = pipeline.ingest_source(source, text)
+            # Keep catalog repair possible even if the process stops after this job.
+            if not self._catalog_dirty.exists():
+                self._catalog_dirty.parent.mkdir(parents=True, exist_ok=True)
+                self._catalog_dirty.touch()
+            result = pipeline.persist_analysis(source, text, data, fallback=fallback)
             source.status = SourceStatus.INGESTED
             self.store.upsert_source(source)
 
@@ -292,10 +310,6 @@ class IngestionManager:
             job.error = ""
             job.updated_at = now()
             self.store.upsert_job(job)
-            _emit(progress, "done", job,
-                  f"{source.title}: {len(result.pages)} pages")
-            if result.fallback:
-                _emit(progress, "warning", job, f"{source.title}: {result.fallback}")
         except Exception as exc:  # noqa: BLE001 - surface, don't crash the queue
             source.status = SourceStatus.FAILED
             self.store.upsert_source(source)
@@ -305,45 +319,104 @@ class IngestionManager:
             job.updated_at = now()
             self.store.upsert_job(job)
             _emit(progress, "error", job, str(exc))
+            return False
+
+        _emit(progress, "done", job, f"{source.title}: {len(result.pages)} pages")
+        if result.fallback:
+            _emit(progress, "warning", job, f"{source.title}: {result.fallback}")
+        return True
 
     def process_pending(self, progress: Progress | None = None, *, max_jobs: int | None = None) -> int:
-        """Process queued jobs serially. Returns number of jobs completed."""
-        pipeline = ExtractionPipeline(self.project, self.provider)
+        """Process queued jobs and return the number completed by this run."""
+        if not self._run_lock.acquire(blocking=False):
+            return 0
+        try:
+            return self._drain(progress, max_jobs)
+        finally:
+            self._run_lock.release()
+
+    def _drain(self, progress: Progress | None, max_jobs: int | None) -> int:
+        provider = self.provider
+        pipeline = ExtractionPipeline(self.project, provider)
+        workers = self.project.settings.ingestion_workers
+        if type(workers) is not int or not 1 <= workers <= 3:
+            workers = DEFAULT_INGESTION_WORKERS
         done = 0
-        while not self._cancel.is_set():
-            pending = [j for j in self.store.pending_jobs()
-                       if j.state != JobState.FAILED]
-            # Only pick genuinely queued jobs whose attempts are under the cap.
-            queued = [j for j in pending if j.attempts < 3]
-            if not queued:
-                break
-            job = queued[0]
-            self._process_job(job, pipeline, progress)
-            if job.state == JobState.DONE:
-                done += 1
-            if max_jobs and done >= max_jobs:
-                break
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ingest-analysis") as executor:
+            while not self._cancel.is_set():
+                # RUNNING rows from an interrupted run are eligible for retry.
+                queued = [job for job in self.store.pending_jobs() if job.attempts < 3]
+                if not queued:
+                    break
+                # Reserve a completion slot for each job we start.
+                slots = min(workers, max(1, max_jobs - done)) if max_jobs else workers
+                batch = []
+                for job in queued[:slots]:
+                    if self._cancel.is_set():
+                        break
+                    source = self._start_job(job, progress)
+                    if source is not None:
+                        future = executor.submit(self._analyze_source, source, provider)
+                        batch.append((job, source, future))
+
+                # Apply in queue order, even if a source needs another attempt.
+                for job, source, future in batch:
+                    while True:
+                        if self._finish_job(job, source, future, pipeline, progress):
+                            done += 1
+                            break
+                        if job.state != JobState.QUEUED or self._cancel.is_set():
+                            break
+                        source = self._start_job(job, progress)
+                        if source is None:
+                            break
+                        future = executor.submit(self._analyze_source, source, provider)
+                if max_jobs and done >= max_jobs:
+                    break
+
+        try:
+            if self.needs_catalog_refresh():
+                pipeline.rebuild_catalog()
+                self._catalog_dirty.unlink(missing_ok=True)
+        except OSError as exc:
+            raise CatalogRefreshError(done, exc) from exc
         return done
 
     # -- threaded (UI) -------------------------------------------------------
-    def start(self, progress: Progress | None = None, on_finish: Callable[[int], None] | None = None) -> None:
-        if self._thread and self._thread.is_alive():
+    def start(self, progress: Progress | None = None, on_finish: Callable[[int], None] | None = None,
+              *, on_error: Callable[[str], None] | None = None) -> None:
+        if not self._run_lock.acquire(blocking=False):
             return
         self._cancel.clear()
 
         def _run():
-            count = self.process_pending(progress)
-            if on_finish:
-                on_finish(count)
+            count = 0
+            try:
+                count = self._drain(progress, None)
+            except CatalogRefreshError as exc:
+                count = exc.completed
+                if on_error is None:
+                    raise
+                on_error(str(exc))
+            finally:
+                self._run_lock.release()
+                if on_finish:
+                    on_finish(count)
 
-        self._thread = threading.Thread(target=_run, daemon=True, name="ingest")
-        self._thread.start()
+        try:
+            threading.Thread(target=_run, daemon=True, name="ingest").start()
+        except BaseException:
+            self._run_lock.release()
+            raise
 
     def cancel(self) -> None:
         self._cancel.set()
 
     def is_running(self) -> bool:
-        return bool(self._thread and self._thread.is_alive())
+        return self._run_lock.locked()
+
+    def needs_catalog_refresh(self) -> bool:
+        return self._catalog_dirty.exists()
 
 
 def _emit(progress: Progress | None, event: str, job: Job, message: str) -> None:
